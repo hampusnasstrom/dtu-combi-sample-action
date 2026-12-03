@@ -11,3 +11,5 @@ A direct HTTP implementation was rejected because it duplicates NOMAD authentica
 Missing deposits and library references remain warnings and do not prevent sample generation. RTP overwrites sputtering values for the same laboratory identifier. Duplicate matches use the newest entry and lexicographically smallest entry ID for exact ties. Dry runs generate summaries and change detection without uploading or reprocessing.
 
 Existing archive JSON is compared by content rather than whitespace or object-key order. Invalid existing JSON is treated as changed.
+
+The workflow requests up to three Temporal activity attempts for raised failures. The activity reports caught NOMAD failures in its output instead of raising them, so those reported failures do not trigger Temporal retries.

@@ -46,6 +46,12 @@ def normalize_archive(data: dict) -> bytes:
     ).encode()
 
 
+def reprocess_upload(upload_id: str) -> None:
+    from nomad.processing import Upload
+
+    Upload.get(upload_id).process_upload()
+
+
 def search_entries(
     schema_name: str, user_id: str, source_upload_ids: list[str] | None = None
 ) -> list[dict]:
@@ -326,8 +332,7 @@ async def create_combinatorial_samples(
 
         output.warnings = warnings
         upload_files = StagingUploadFiles(data.upload_id)
-        if not data.dry_run:
-            upload_files.raw_create_directory(RAW_DIRECTORY)
+        directory_created = False
 
         for sample in samples:
             lab_id = sample['lab_id']
@@ -345,6 +350,9 @@ async def create_combinatorial_samples(
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         changed = True
             if changed and not data.dry_run:
+                if not directory_created:
+                    upload_files.raw_create_directory(RAW_DIRECTORY)
+                    directory_created = True
                 with upload_files.raw_file(relative_path, 'wb') as destination:
                     destination.write(content)
             output.archives.append(
@@ -362,7 +370,8 @@ async def create_combinatorial_samples(
 
         if not data.dry_run and output.generated:
             output.uploaded = True
-            output.triggered_reprocessing = False
+            reprocess_upload(data.upload_id)
+            output.triggered_reprocessing = True
     except Exception as exc:
         output.errors.append(str(exc))
 

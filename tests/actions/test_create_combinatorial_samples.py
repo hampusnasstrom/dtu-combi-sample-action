@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import sys
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -29,6 +30,8 @@ def activity_backend(monkeypatch):
     archives = {}
     files = {}
     operations = []
+    fail_write_paths = set()
+    reprocess_failure = []
 
     def search(**kwargs):
         schema = kwargs['query']['section_defs.definition_qualified_name:all'][0]
@@ -57,6 +60,8 @@ def activity_backend(monkeypatch):
             operations.append((mode, path))
             if mode == 'rb':
                 return io.BytesIO(files[path])
+            if path in fail_write_paths:
+                raise OSError(f'Could not write {path}')
 
             class Writer(io.BytesIO):
                 def close(self):
@@ -72,9 +77,25 @@ def activity_backend(monkeypatch):
         def read(self, archive, entry_id, upload_id):
             return json.load(archive)
 
+    def reprocess(upload_id):
+        operations.append(('reprocess', upload_id))
+        if reprocess_failure:
+            raise RuntimeError('Reprocessing could not be started')
+
     monkeypatch.setattr(activities, 'nomad_search', search)
     monkeypatch.setattr(activities, 'StagingUploadFiles', UploadFiles)
     monkeypatch.setattr(activities, 'RequiredReader', Reader)
+    monkeypatch.setitem(
+        sys.modules,
+        'nomad.processing',
+        SimpleNamespace(
+            Upload=SimpleNamespace(
+                get=lambda upload_id: SimpleNamespace(
+                    process_upload=lambda: reprocess(upload_id)
+                )
+            )
+        ),
+    )
 
     def add(schema, entry_id, timestamp, data):
         entries.setdefault(schema, []).append(
@@ -96,7 +117,13 @@ def activity_backend(monkeypatch):
         )
 
     return SimpleNamespace(
-        add=add, run=run, entries=entries, files=files, operations=operations
+        add=add,
+        run=run,
+        entries=entries,
+        files=files,
+        operations=operations,
+        fail_write_paths=fail_write_paths,
+        reprocess_failure=reprocess_failure,
     )
 
 
@@ -229,19 +256,38 @@ def test_activity_dry_run_is_read_only_and_reports_existing_and_changed_archives
     absent = backend.run(dry_run=True)
     assert not absent.errors
     assert (absent.generated, absent.unchanged) == (2, 0)
+    assert absent.destination_upload_id == 'destination'
     assert {archive.relative_path for archive in absent.archives} == {
         'automatic-combinatorial-samples/L1_0.archive.json',
         'automatic-combinatorial-samples/L1_1.archive.json',
     }
     assert all(archive.changed for archive in absent.archives)
+    assert {archive.upload_id for archive in absent.archives} == {'destination'}
     assert not absent.uploaded and not absent.triggered_reprocessing
     assert backend.files == {'unrelated.txt': b'untouched'}
     assert not any(op[0] in ('mkdir', 'wb') for op in backend.operations)
+    assert not any(op[0] == 'reprocess' for op in backend.operations)
 
     written = backend.run()
     assert not written.errors
     assert (written.generated, written.unchanged) == (2, 0)
+    writes = [op for op in backend.operations if op[0] == 'wb']
+    reprocesses = [op for op in backend.operations if op[0] == 'reprocess']
+    assert len(writes) == written.generated
+    assert reprocesses == [('reprocess', 'destination')]
+    assert backend.operations.index(reprocesses[0]) > max(
+        backend.operations.index(write) for write in writes
+    )
+    assert written.uploaded and written.triggered_reprocessing
     original = backend.files.copy()
+
+    backend.operations.clear()
+    unchanged = backend.run()
+    assert not unchanged.errors
+    assert (unchanged.generated, unchanged.unchanged) == (0, 2)
+    assert not unchanged.uploaded and not unchanged.triggered_reprocessing
+    assert not any(op[0] in ('mkdir', 'wb', 'reprocess') for op in backend.operations)
+
     # Change just one existing archive; keep the other byte-for-byte identical.
     backend.files['automatic-combinatorial-samples/L1_0.archive.json'] = b'old'
     backend.operations.clear()
@@ -260,16 +306,79 @@ def test_activity_dry_run_is_read_only_and_reports_existing_and_changed_archives
         == (original['automatic-combinatorial-samples/L1_1.archive.json'])
     )
     assert not any(op[0] in ('mkdir', 'wb') for op in backend.operations)
+    assert not any(op[0] == 'reprocess' for op in backend.operations)
 
     backend.operations.clear()
     updated = backend.run()
     assert not updated.errors
     assert (updated.generated, updated.unchanged) == (1, 1)
-    assert updated.uploaded and not updated.triggered_reprocessing
+    assert updated.uploaded and updated.triggered_reprocessing
     assert backend.files == original
     assert [op for op in backend.operations if op[0] == 'wb'] == [
         ('wb', 'automatic-combinatorial-samples/L1_0.archive.json')
     ]
+    assert [op for op in backend.operations if op[0] == 'reprocess'] == [
+        ('reprocess', 'destination')
+    ]
+
+
+def test_activity_does_not_reprocess_when_a_changed_archive_write_fails(
+    activity_backend,
+):
+    backend = activity_backend
+    backend.add(
+        'EDXMeasurement',
+        'edx',
+        '2024-01-01',
+        {'samples': [{'lab_id': 'L1'}], 'results': [{}]},
+    )
+    path = 'automatic-combinatorial-samples/L1_0.archive.json'
+    backend.fail_write_paths.add(path)
+
+    output = backend.run()
+
+    assert output.errors
+    assert output.destination_upload_id == 'destination'
+    assert not output.uploaded and not output.triggered_reprocessing
+    assert not any(op[0] == 'reprocess' for op in backend.operations)
+    assert path not in backend.files
+
+
+def test_activity_does_not_reprocess_after_a_partial_write_failure(activity_backend):
+    backend = activity_backend
+    backend.add(
+        'EDXMeasurement',
+        'edx',
+        '2024-01-01',
+        {'samples': [{'lab_id': 'L1'}], 'results': [{}, {}]},
+    )
+    first = 'automatic-combinatorial-samples/L1_0.archive.json'
+    second = 'automatic-combinatorial-samples/L1_1.archive.json'
+    backend.fail_write_paths.add(second)
+
+    output = backend.run()
+
+    assert output.errors == [f'Could not write {second}']
+    assert first in backend.files and second not in backend.files
+    assert not output.uploaded and not output.triggered_reprocessing
+    assert not any(op[0] == 'reprocess' for op in backend.operations)
+
+
+def test_activity_reports_successful_upload_when_reprocessing_fails(activity_backend):
+    backend = activity_backend
+    backend.add(
+        'EDXMeasurement',
+        'edx',
+        '2024-01-01',
+        {'samples': [{'lab_id': 'L1'}], 'results': [{}]},
+    )
+    backend.reprocess_failure.append(True)
+
+    output = backend.run()
+
+    assert output.errors == ['Reprocessing could not be started']
+    assert output.uploaded and not output.triggered_reprocessing
+    assert len([op for op in backend.operations if op[0] == 'reprocess']) == 1
 
 
 def test_activity_preserves_rtp_precedence_and_missing_source_warnings(
@@ -482,7 +591,7 @@ def test_activity_treats_semantically_equivalent_json_as_unchanged(activity_back
     assert not output.archives[0].changed
     assert not output.uploaded and not output.triggered_reprocessing
     assert backend.files[path] == original
-    assert not any(op[0] == 'wb' for op in backend.operations)
+    assert not any(op[0] in ('mkdir', 'wb', 'reprocess') for op in backend.operations)
 
 
 def test_activity_generates_samples_for_cleaved_and_unmatched_libraries(
@@ -614,11 +723,17 @@ def test_activity_detects_changed_json_values(activity_backend, dry_run):
     assert (output.generated, output.unchanged) == (1, 0)
     assert output.archives[0].changed
     assert output.uploaded is not dry_run
+    assert output.triggered_reprocessing is not dry_run
     if dry_run:
         assert backend.files[path] == original
-        assert not any(op[0] in ('mkdir', 'wb') for op in backend.operations)
+        assert not any(
+            op[0] in ('mkdir', 'wb', 'reprocess') for op in backend.operations
+        )
     else:
         assert json.loads(backend.files[path])['data']['thickness']['value'] == 1
+        assert [op for op in backend.operations if op[0] == 'reprocess'] == [
+            ('reprocess', 'destination')
+        ]
 
 
 def test_workflow_configures_activity_retries_and_forwards_output(monkeypatch):
@@ -637,6 +752,31 @@ def test_workflow_configures_activity_retries_and_forwards_output(monkeypatch):
     assert kwargs['start_to_close_timeout'] == timedelta(minutes=10)
     expected_maximum_attempts = 3
     assert kwargs['retry_policy'].maximum_attempts == expected_maximum_attempts
+
+
+def test_workflow_returns_reported_activity_errors_without_requesting_retry(
+    activity_backend, monkeypatch
+):
+    from dtu_combi_sample_action.actions.create_combinatorial_samples import workflows
+
+    backend = activity_backend
+    backend.add(
+        'EDXMeasurement',
+        'edx',
+        '2024-01-01',
+        {'samples': [{'lab_id': 'L1'}], 'results': [{}]},
+    )
+    backend.reprocess_failure.append(True)
+    activity_result = backend.run()
+    execute_activity = AsyncMock(return_value=activity_result)
+    monkeypatch.setattr(workflows.workflow, 'execute_activity', execute_activity)
+    data = CreateCombinatorialSamplesInput(upload_id='destination', user_id='user')
+
+    result = asyncio.run(CreateCombinatorialSamplesWorkflow().run(data))
+
+    assert result.errors == ['Reprocessing could not be started']
+    assert result.uploaded and not result.triggered_reprocessing
+    execute_activity.assert_awaited_once()
 
 
 def test_workflow_propagates_activity_failure(monkeypatch):
