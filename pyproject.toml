@@ -7,7 +7,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "License :: OSI Approved :: MIT License",
@@ -16,7 +15,7 @@ name = "dtu-combi-sample-action"
 description = "NOMAD plugin with action for generating combinatorial samples when using the DTU nanolab plugin"
 version = "0.1.0"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Hampus Näsström", email = "hampus.naesstroem@physik.hu-berlin.de" },
 ]
@@ -26,6 +25,7 @@ maintainers = [
 license = { file = "LICENSE" }
 dependencies = [
     "nomad-lab>=1.4.3",
+    "nomad-dtu-nanolab-plugin @ git+https://github.com/DTU-Nanolab-materials-discovery/nomad-dtu-nanolab-plugin.git",
     "pydantic",
     "temporalio"
 ]
@@ -130,7 +130,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [project.entry-points.'nomad.plugin']
-action_entry_point = "dtu_combi_sample_action.actions:simple_action_entry_point"
+action_entry_point = "dtu_combi_sample_action.actions:create_combinatorial_samples_entry_point"
 
 [tool.cruft]
 # Avoid updating workflow files, this leads to permissions issues

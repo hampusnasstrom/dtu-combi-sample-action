@@ -1,3 +1,5 @@
-from dtu_combi_sample_action.actions.simple_action import simple_action_entry_point
+from dtu_combi_sample_action.actions.create_combinatorial_samples import (
+    create_combinatorial_samples_entry_point,
+)
 
-__all__ = ['simple_action_entry_point']
+__all__ = ['create_combinatorial_samples_entry_point']
