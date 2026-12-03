@@ -6,7 +6,7 @@ This `nomad` plugin was generated with `Cookiecutter` along with `@nomad`'s [`co
 
 ## Development
 
-If you want to develop locally this plugin, clone the project and in the plugin folder, create a virtual environment (you can use Python 3.10, 3.11 or 3.12):
+If you want to develop locally this plugin, clone the project and in the plugin folder, create a virtual environment (Python 3.11 or newer is required; Python 3.11 and 3.12 are supported):
 ```sh
 git clone https://github.com/hampusnasstrom/dtu-combi-sample-action.git
 cd dtu-combi-sample-action
