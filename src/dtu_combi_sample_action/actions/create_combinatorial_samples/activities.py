@@ -1,6 +1,7 @@
 import hashlib
 import json
 from collections import defaultdict
+from datetime import UTC, datetime
 
 from nomad.app.v1.models.models import MetadataPagination, MetadataRequired
 from nomad.archive import RequiredReader
@@ -17,15 +18,27 @@ from dtu_combi_sample_action.actions.create_combinatorial_samples.models import 
 RAW_DIRECTORY = 'automatic-combinatorial-samples'
 
 
-def _entry_sort_key(entry: dict) -> tuple:
-    processing = (
-        entry.get('processed')
-        or entry.get('last_processing_time')
-        or entry.get('published')
-        or ''
+def _entry_sort_key(entry: dict) -> datetime:
+    processing = entry.get('last_processing_time')
+    if not processing:
+        processing = datetime.min.replace(tzinfo=UTC)
+    elif isinstance(processing, str):
+        processing = datetime.fromisoformat(processing.replace('Z', '+00:00'))
+    if processing.tzinfo is None:
+        processing = processing.replace(tzinfo=UTC)
+    return processing
+
+
+def _newest_entries(entries: list[dict]) -> list[dict]:
+    return sorted(
+        sorted(entries, key=lambda entry: entry.get('entry_id', '')),
+        key=_entry_sort_key,
+        reverse=True,
     )
-    entry_id = entry.get('entry_id', '')
-    return (processing, entry_id)
+
+
+def _upload_archive_reference(entry: dict) -> str:
+    return f'../uploads/{entry["upload_id"]}/archive/{entry["entry_id"]}#data'
 
 
 def normalize_archive(data: dict) -> bytes:
@@ -48,7 +61,9 @@ def search_entries(
             owner='visible',
             user_id=user_id,
             query=query,
-            required=MetadataRequired(include=['entry_id', 'upload_id']),
+            required=MetadataRequired(
+                include=['entry_id', 'upload_id', 'last_processing_time']
+            ),
             pagination=MetadataPagination(page_size=100, page_after_value=next_page),
         )
         all_entries.extend(response.data)
@@ -78,7 +93,7 @@ def hydrate_entries(entries: list[dict], required: dict | str = '*') -> list[dic
 def merge_depositions(entries: list[dict], method: str) -> tuple[dict, list[str]]:
     by_lab: dict[str, dict] = {}
     warnings: list[str] = []
-    for entry in sorted(entries, key=_entry_sort_key, reverse=True):
+    for entry in _newest_entries(entries):
         data = entry.get('data', {})
         params = (
             data.get('deposition_parameters', {})
@@ -112,7 +127,7 @@ def merge_depositions(entries: list[dict], method: str) -> tuple[dict, list[str]
                     'name', 'unknown'
                 ),
                 'deposition/interpolation': 'None',
-                'deposition/source': f'../uploads/{entry["upload_id"]}/archive/{entry["entry_id"]}#data',
+                'deposition/source': _upload_archive_reference(entry),
                 'deposition/method': method,
                 'deposition/upload_id': entry['upload_id'],
             }
@@ -148,8 +163,8 @@ def build_edx_samples(
     edx_entries: list[dict], library_data: dict, libraries: dict, warnings: list[str]
 ) -> dict:
     sample_data: dict[str, dict] = defaultdict(dict)
-    for entry in sorted(edx_entries, key=_entry_sort_key, reverse=True):
-        edx_ref = f'../uploads/{entry["upload_id"]}/archive/{entry["entry_id"]}#data'
+    for entry in _newest_entries(edx_entries):
+        edx_ref = _upload_archive_reference(entry)
         associated_libraries = {
             item.get('lab_id')
             for item in entry.get('data', {}).get('samples', [])
@@ -170,6 +185,8 @@ def build_edx_samples(
                 )
             for index, result in enumerate(entry.get('data', {}).get('results', [])):
                 lab_id = f'{library_lab_id}_{index}'
+                if lab_id in sample_data[library_lab_id]:
+                    continue
                 thickness = result.get('layer_thickness')
                 if thickness is not None:
                     thickness *= 1e9
@@ -288,18 +305,20 @@ async def create_combinatorial_samples(
             )
         )
 
-        sputtering, w1 = merge_depositions(sputtering_entries, 'Sputtering')
-        rtp, w2 = merge_depositions(rtp_entries, 'Rapid Thermal Processing')
+        sputtering, sputtering_warnings = merge_depositions(
+            sputtering_entries, 'Sputtering'
+        )
+        rtp, rtp_warnings = merge_depositions(rtp_entries, 'Rapid Thermal Processing')
         sputtering.update(rtp)
-        warnings.extend(w1 + w2)
+        warnings.extend(sputtering_warnings + rtp_warnings)
         apply_cleaving(cleaving_entries, sputtering, warnings)
 
         libraries = {}
-        for entry in library_entries:
+        for entry in _newest_entries(library_entries):
             lab_id = entry.get('data', {}).get('lab_id')
-            if lab_id:
+            if lab_id and lab_id not in libraries:
                 libraries[lab_id] = {
-                    'reference': f'../uploads/{entry["upload_id"]}/archive/{entry["entry_id"]}#data',
+                    'reference': _upload_archive_reference(entry),
                     'upload_id': entry['upload_id'],
                 }
 
@@ -308,7 +327,8 @@ async def create_combinatorial_samples(
 
         output.warnings = warnings
         upload_files = StagingUploadFiles(data.upload_id)
-        upload_files.raw_create_directory(RAW_DIRECTORY)
+        if not data.dry_run:
+            upload_files.raw_create_directory(RAW_DIRECTORY)
 
         for sample in samples:
             lab_id = sample['lab_id']
