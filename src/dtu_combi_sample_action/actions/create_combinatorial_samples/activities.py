@@ -95,16 +95,31 @@ def hydrate_entries(entries: list[dict], required: dict | str = '*') -> list[dic
     return hydrated
 
 
+_DEPOSITION_FIELD_MAPPINGS = {
+    'Sputtering': {
+        'parameters': 'deposition_parameters',
+        'time': 'deposition_time',
+        'pressure': 'sputter_pressure',
+        'temperature': 'deposition_true_temperature',
+    },
+    'Rapid Thermal Processing': {
+        'parameters': 'overview',
+        'time': 'annealing_time',
+        'pressure': 'annealing_pressure',
+        'temperature': 'annealing_temperature',
+    },
+}
+
+
 def merge_depositions(entries: list[dict], method: str) -> tuple[dict, list[str]]:
     by_lab: dict[str, dict] = {}
     warnings: list[str] = []
+    field_mapping = _DEPOSITION_FIELD_MAPPINGS.get(
+        method, _DEPOSITION_FIELD_MAPPINGS['Rapid Thermal Processing']
+    )
     for entry in _newest_entries(entries):
         data = entry.get('data', {})
-        params = (
-            data.get('deposition_parameters', {})
-            if method == 'Sputtering'
-            else data.get('overview', {})
-        )
+        params = data.get(field_mapping['parameters'], {})
         lab_ids = [
             item.get('lab_id') for item in data.get('samples', []) if item.get('lab_id')
         ]
@@ -114,19 +129,9 @@ def merge_depositions(entries: list[dict], method: str) -> tuple[dict, list[str]
             )
         for lab_id in lab_ids:
             deposit = {
-                'deposition/time': params.get(
-                    'deposition_time' if method == 'Sputtering' else 'annealing_time'
-                ),
-                'deposition/pressure': params.get(
-                    'sputter_pressure'
-                    if method == 'Sputtering'
-                    else 'annealing_pressure'
-                ),
-                'deposition/temperature': params.get(
-                    'deposition_true_temperature'
-                    if method == 'Sputtering'
-                    else 'annealing_temperature'
-                ),
+                'deposition/time': params.get(field_mapping['time']),
+                'deposition/pressure': params.get(field_mapping['pressure']),
+                'deposition/temperature': params.get(field_mapping['temperature']),
                 'deposition/material_space': params.get('material_space'),
                 'deposition/operator': entry.get('main_author', {}).get(
                     'name', 'unknown'
