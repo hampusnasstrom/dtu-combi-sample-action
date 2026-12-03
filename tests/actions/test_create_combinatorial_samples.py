@@ -504,6 +504,73 @@ def test_rtp_overwrites_sputtering_deposition_fields():
     assert sputtering_data['L1']['deposition/material_space'] == 'B'
 
 
+@pytest.mark.parametrize(
+    ('method', 'parameters', 'expected_fields'),
+    [
+        (
+            'Sputtering',
+            {
+                'deposition_parameters': {
+                    'deposition_time': 10,
+                    'sputter_pressure': 0.1,
+                    'deposition_true_temperature': 200,
+                    'material_space': 'Sputtering material',
+                },
+                'overview': {
+                    'annealing_time': 20,
+                    'annealing_pressure': 0.2,
+                    'annealing_temperature': 300,
+                },
+            },
+            {
+                'deposition/time': 10,
+                'deposition/pressure': 0.1,
+                'deposition/temperature': 200,
+                'deposition/material_space': 'Sputtering material',
+            },
+        ),
+        (
+            'Rapid Thermal Processing',
+            {
+                'deposition_parameters': {
+                    'deposition_time': 10,
+                    'sputter_pressure': 0.1,
+                    'deposition_true_temperature': 200,
+                },
+                'overview': {
+                    'annealing_time': 20,
+                    'annealing_pressure': 0.2,
+                    'annealing_temperature': 300,
+                    'material_space': 'RTP material',
+                },
+            },
+            {
+                'deposition/time': 20,
+                'deposition/pressure': 0.2,
+                'deposition/temperature': 300,
+                'deposition/material_space': 'RTP material',
+            },
+        ),
+    ],
+)
+def test_merge_depositions_maps_method_specific_parameters(
+    method, parameters, expected_fields
+):
+    merged, warnings = merge_depositions(
+        [
+            {
+                'entry_id': 'deposition',
+                'upload_id': 'upload',
+                'data': {'samples': [{'lab_id': 'L1'}], **parameters},
+            }
+        ],
+        method,
+    )
+
+    assert all(merged['L1'][key] == value for key, value in expected_fields.items())
+    assert warnings == []
+
+
 def test_cleaving_preserves_parent_deposition_and_warns_when_missing():
     library_data = {'L1': {'deposition/time': 10}}
     warnings = []
