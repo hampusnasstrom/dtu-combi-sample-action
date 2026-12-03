@@ -1,7 +1,9 @@
 import asyncio
 import io
 import json
+from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,6 +16,10 @@ from dtu_combi_sample_action.actions.create_combinatorial_samples.activities imp
 )
 from dtu_combi_sample_action.actions.create_combinatorial_samples.models import (
     CreateCombinatorialSamplesInput,
+    CreateCombinatorialSamplesOutput,
+)
+from dtu_combi_sample_action.actions.create_combinatorial_samples.workflows import (
+    CreateCombinatorialSamplesWorkflow,
 )
 
 
@@ -451,3 +457,196 @@ def test_normalized_archive_hash_is_order_and_format_insensitive():
     left = {'lab_id': 'L1', 'deposition': {'time': 10}}
     right = {'deposition': {'time': 10}, 'lab_id': 'L1'}
     assert normalize_archive(left) == normalize_archive(right)
+
+
+def test_activity_treats_semantically_equivalent_json_as_unchanged(activity_backend):
+    backend = activity_backend
+    backend.add(
+        'EDXMeasurement',
+        'edx',
+        '2024-01-01',
+        {'samples': [{'lab_id': 'L1'}], 'results': [{'layer_thickness': 1e-9}]},
+    )
+    initial = backend.run()
+    path = initial.archives[0].relative_path
+    archive = json.loads(backend.files[path])
+    archive['data'] = dict(reversed(list(archive['data'].items())))
+    backend.files[path] = json.dumps(archive, separators=(',', ':')).encode()
+    original = backend.files[path]
+    backend.operations.clear()
+
+    output = backend.run()
+
+    assert not output.errors
+    assert (output.generated, output.unchanged) == (0, 1)
+    assert not output.archives[0].changed
+    assert not output.uploaded and not output.triggered_reprocessing
+    assert backend.files[path] == original
+    assert not any(op[0] == 'wb' for op in backend.operations)
+
+
+def test_activity_generates_samples_for_cleaved_and_unmatched_libraries(
+    activity_backend,
+):
+    backend = activity_backend
+    backend.add(
+        'DTUSputtering',
+        'sputter',
+        '2024-01-01',
+        {
+            'samples': [{'lab_id': 'wafer_1'}],
+            'deposition_parameters': {'deposition_time': 42},
+        },
+    )
+    backend.add(
+        'DTULibraryCleaving',
+        'cleave',
+        '2024-01-01',
+        {
+            'child_libraries': [
+                {'lab_id': 'wafer_1_A'},
+                {'lab_id': 'unknown_B'},
+                {},
+            ]
+        },
+    )
+    backend.add(
+        'DTUCombinatorialLibrary',
+        'library',
+        '2024-01-01',
+        {'lab_id': 'wafer_1_A'},
+    )
+    backend.add(
+        'EDXMeasurement',
+        'edx',
+        '2024-01-01',
+        {
+            'samples': [{'lab_id': 'wafer_1_A'}, {'lab_id': 'unknown_B'}],
+            'results': [
+                {
+                    'layer_thickness': 2e-9,
+                    'quantifications': [
+                        {'element': None, 'atomic_fraction': 0.1},
+                        {'element': 'Al', 'atomic_fraction': 0.9},
+                    ],
+                },
+                {'layer_thickness': 3e-9},
+            ],
+        },
+    )
+
+    output = backend.run()
+
+    assert not output.errors
+    expected_sample_count = 4
+    assert output.generated == expected_sample_count
+    archives = {
+        archive.lab_id: json.loads(backend.files[archive.relative_path])['data']
+        for archive in output.archives
+    }
+    assert set(archives) == {
+        'wafer_1_A_0',
+        'wafer_1_A_1',
+        'unknown_B_0',
+        'unknown_B_1',
+    }
+    expected_deposition_time = 42
+    assert archives['wafer_1_A_0']['deposition']['time'] == expected_deposition_time
+    assert archives['wafer_1_A_0']['deposition']['source'] == (
+        '../uploads/source/archive/sputter#data'
+    )
+    assert archives['wafer_1_A_0']['library']['reference'] == (
+        '../uploads/source/archive/library#data'
+    )
+    assert 'deposition' not in archives['unknown_B_0']
+    assert archives['unknown_B_0']['thickness']['value'] == pytest.approx(2)
+    assert archives['wafer_1_A_1']['thickness']['value'] == pytest.approx(3)
+    assert any('unknown_B has unmatched parent unknown' in w for w in output.warnings)
+    assert any(
+        'cleave has no child laboratory identifier' in w for w in output.warnings
+    )
+    assert any('has no element name' in w for w in output.warnings)
+    assert any(
+        'unknown_B has no combinatorial library reference' in w for w in output.warnings
+    )
+
+
+def test_activity_warns_when_source_records_have_no_laboratory_ids(activity_backend):
+    backend = activity_backend
+    backend.add('DTUSputtering', 'sputter', '2024-01-01', {'samples': [{}]})
+    backend.add('DtuRTP', 'rtp', '2024-01-01', {'samples': []})
+    backend.add('EDXMeasurement', 'edx', '2024-01-01', {'results': [{}]})
+
+    output = backend.run(dry_run=True)
+
+    assert not output.errors
+    assert output.archives == []
+    assert any(
+        'Sputtering entry sputter has no associated' in w for w in output.warnings
+    )
+    assert any(
+        'Rapid Thermal Processing entry rtp has no associated' in w
+        for w in output.warnings
+    )
+    assert any('EDX entry edx has no associated' in w for w in output.warnings)
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_activity_detects_changed_json_values(activity_backend, dry_run):
+    backend = activity_backend
+    backend.add(
+        'EDXMeasurement',
+        'edx',
+        '2024-01-01',
+        {'samples': [{'lab_id': 'L1'}], 'results': [{'layer_thickness': 1e-9}]},
+    )
+    initial = backend.run()
+    path = initial.archives[0].relative_path
+    archive = json.loads(backend.files[path])
+    archive['data']['thickness']['value'] = 999
+    backend.files[path] = json.dumps(archive).encode()
+    original = backend.files[path]
+    backend.operations.clear()
+
+    output = backend.run(dry_run=dry_run)
+
+    assert not output.errors
+    assert (output.generated, output.unchanged) == (1, 0)
+    assert output.archives[0].changed
+    assert output.uploaded is not dry_run
+    if dry_run:
+        assert backend.files[path] == original
+        assert not any(op[0] in ('mkdir', 'wb') for op in backend.operations)
+    else:
+        assert json.loads(backend.files[path])['data']['thickness']['value'] == 1
+
+
+def test_workflow_configures_activity_retries_and_forwards_output(monkeypatch):
+    from dtu_combi_sample_action.actions.create_combinatorial_samples import workflows
+
+    expected = CreateCombinatorialSamplesOutput(generated=2)
+    execute_activity = AsyncMock(return_value=expected)
+    monkeypatch.setattr(workflows.workflow, 'execute_activity', execute_activity)
+    data = CreateCombinatorialSamplesInput(upload_id='upload', user_id='user')
+
+    result = asyncio.run(CreateCombinatorialSamplesWorkflow().run(data))
+
+    assert result is expected
+    args, kwargs = execute_activity.call_args
+    assert args == (activities.create_combinatorial_samples, data)
+    assert kwargs['start_to_close_timeout'] == timedelta(minutes=10)
+    expected_maximum_attempts = 3
+    assert kwargs['retry_policy'].maximum_attempts == expected_maximum_attempts
+
+
+def test_workflow_propagates_activity_failure(monkeypatch):
+    from dtu_combi_sample_action.actions.create_combinatorial_samples import workflows
+
+    execute_activity = AsyncMock(side_effect=RuntimeError('activity failed'))
+    monkeypatch.setattr(workflows.workflow, 'execute_activity', execute_activity)
+    data = CreateCombinatorialSamplesInput(upload_id='upload', user_id='user')
+
+    with pytest.raises(RuntimeError, match='activity failed'):
+        asyncio.run(CreateCombinatorialSamplesWorkflow().run(data))
+
+    assert execute_activity.await_count == 1

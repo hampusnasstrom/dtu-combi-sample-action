@@ -1,4 +1,3 @@
-import hashlib
 import json
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -339,10 +338,12 @@ async def create_combinatorial_samples(
             changed = True
             if upload_files.raw_path_exists(relative_path):
                 with upload_files.raw_file(relative_path, 'rb') as existing:
-                    changed = (
-                        hashlib.sha256(existing.read()).hexdigest()
-                        != hashlib.sha256(content).hexdigest()
-                    )
+                    try:
+                        changed = normalize_archive(json.load(existing)) != (
+                            normalize_archive({'data': sample})
+                        )
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        changed = True
             if changed and not data.dry_run:
                 with upload_files.raw_file(relative_path, 'wb') as destination:
                     destination.write(content)
